@@ -4802,7 +4802,11 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g retire
-RUN npm install -g @mdn/mdn-http-observatory || echo "observatory niet geinstalleerd (optioneel)"
+RUN for i in 1 2 3; do \
+      npm install -g @mdn/mdn-http-observatory > /opt/mdn-observatory-build.log 2>&1 && exit 0; \
+      echo "observatory-install poging $i mislukt, nieuwe poging..."; sleep 3; \
+    done; \
+    echo "observatory niet geinstalleerd tijdens build (optioneel; wordt bij elke run nogmaals geprobeerd); zie /opt/mdn-observatory-build.log"
 
 # Nuclei (binary). De TEMPLATES zelf worden NIET hier gedownload: dat gebeurt
 # bij elke run in prepare_tools(), met retries, naar een gecachete map op de
@@ -5050,6 +5054,8 @@ KB_MATCH = [
     ("matcht een payment_path_exclude", "payment_scope_info"),
     ("testbereik:", "scan_scope_info"),
     ("domeinbrede js-inventaris:", "domain_js_crawl_info"),
+    ("mdn http observatory alsnog geïnstalleerd", "observatory_installed_info"),
+    ("mdn http observatory kon niet geïnstalleerd worden", "observatory_unavailable_info"),
     ("met allow-credentials: true", "cors_critical"),
     ("teruggespiegeld", "cors_high"),
     ("access-control-allow-origin=*", "cors_wildcard_info"),
@@ -5104,6 +5110,8 @@ LABELS = {
     "payment_scope_info": "Betaalgerelateerd pad correct buiten testbereik gehouden",
     "scan_scope_info": "Testbereik van deze scan (pagina of volledig domein) genoteerd",
     "domain_js_crawl_info": "Extra pagina's doorzocht voor een domeinbrede JavaScript-inventaris",
+    "observatory_installed_info": "MDN HTTP Observatory-tool tijdens voorbereiding alsnog geïnstalleerd",
+    "observatory_unavailable_info": "MDN HTTP Observatory-controle overgeslagen (installatie niet gelukt)",
     "cors_wildcard_info": "CORS staat open voor iedereen, zonder gevoelige gegevens (doorgaans onschuldig)",
     "cors_ok": "Geen CORS-misconfiguratie gevonden",
     "clickjack_ok": "Bescherming tegen clickjacking aanwezig",
@@ -5637,20 +5645,36 @@ def parse_retire(path):
     return out
 
 
-GRADE_RANK = ["F", "D", "C", "B", "A-", "A", "A+"]
+GRADE_RANK = ["M", "T", "F", "D", "C", "B", "A-", "A", "A+"]
 GRADE_COLOR = {
     "A+": "#15803d", "A": "#16a34a", "A-": "#65a30d", "B": "#d97706",
-    "C": "#ea580c", "D": "#dc2626", "F": "#7f1d1d",
+    "C": "#ea580c", "D": "#dc2626", "F": "#7f1d1d", "T": "#7f1d1d", "M": "#7f1d1d",
 }
 
 
 def compute_ssl_grade(path):
-    """Benadert de Qualys SSL Labs-methodologie (score A+ t/m F) op basis
-    van de testssl.sh JSON-uitvoer. Dit is GEEN officiële SSL Labs-score en
-    verstuurt niets naar een derde partij — het werkt daardoor ook voor
-    interne/niet-publiek-bereikbare servers. Bij onvoldoende data wordt
-    eerlijk 'onbekend' teruggegeven in plaats van een gegokte score."""
-    result = {"available": False, "grade": None, "reasons": []}
+    """Haalt de SSL/TLS-score op uit de testssl.sh JSON-uitvoer.
+
+    testssl.sh berekent zelf al een score (A+ t/m F, of T/M bij
+    vertrouwens-/naamproblemen) volgens de SSL Labs 'Server Rating Guide',
+    en zet die al in zijn JSON-uitvoer (id 'overall_grade', met de
+    onderbouwing in 'grade_cap_reason'-regels) — dit is dezelfde score die
+    ook in testssl.html verschijnt. We gebruiken die waarde RECHTSTREEKS in
+    plaats van ze zelf opnieuw te berekenen, om te vermijden dat een eigen,
+    vereenvoudigde herberekening een ander (en mogelijk fout) resultaat
+    geeft dan wat in testssl.html zelf te zien is.
+
+    Enkel als die 'overall_grade' er onverhoopt niet in staat (bv. een
+    oudere testssl.sh-versie, of --disable-rating), valt dit terug op een
+    eigen, bewust voorzichtige benadering die alleen op HIGH/CRITICAL-
+    bevindingen afgaat voor certificaat/cijfersterkte, om te vermijden dat
+    een kleine, informatieve waarschuwing de score onterecht naar F trekt.
+
+    Niets van dit alles wordt naar een derde partij verstuurd — het werkt
+    daardoor ook voor interne/niet-publiek-bereikbare servers. Bij
+    onvoldoende data wordt eerlijk 'onbekend' teruggegeven in plaats van
+    een gegokte score."""
+    result = {"available": False, "grade": None, "reasons": [], "source": None}
     if not os.path.isfile(path):
         return result
     try:
@@ -5661,7 +5685,6 @@ def compute_ssl_grade(path):
         return result
     if not entries:
         return result
-    result["available"] = True
 
     def by_id(idname):
         idname = idname.lower()
@@ -5670,9 +5693,38 @@ def compute_ssl_grade(path):
                 return e
         return None
 
-    def is_bad(e):
-        return e is not None and str(e.get("severity", "")).upper() in (
-            "LOW", "MEDIUM", "HIGH", "CRITICAL")
+    # --- 1) testssl.sh's eigen, native rating (voorkeur) ---
+    native_grade_entry = by_id("overall_grade")
+    if native_grade_entry:
+        grade = str(native_grade_entry.get("finding", "")).strip().upper()
+        if grade in GRADE_COLOR:
+            result["available"] = True
+            result["source"] = "testssl"
+            result["grade"] = grade
+            cap_reasons = [
+                str(e.get("finding", "")).strip()
+                for e in entries
+                if "grade_cap_reason" in str(e.get("id", "")).lower() and e.get("finding")
+            ]
+            result["reasons"] = cap_reasons or [
+                "testssl.sh paste geen score-beperkende factoren toe: moderne "
+                "protocollen, sterke sleuteluitwisseling en sterke cijfers zijn "
+                "in orde volgens zijn eigen 'SSL Server Rating Guide'-berekening."
+            ]
+            return result
+
+    # --- 2) eigen, voorzichtige benadering (enkel als fallback) ---
+    result["available"] = True
+    result["source"] = "aegisprobe-fallback"
+
+    def is_bad(e, min_severity="LOW"):
+        if e is None:
+            return False
+        order = ["OK", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
+        sev = str(e.get("severity", "")).upper()
+        if sev not in order:
+            return False
+        return order.index(sev) >= order.index(min_severity)
 
     cap_grade = "A+"
     reasons = []
@@ -5697,18 +5749,23 @@ def compute_ssl_grade(path):
 
     for vid in ("heartbleed", "ccs", "robot", "sweet32", "freak", "drown",
                 "logjam", "beast", "poodle_ssl", "lucky13", "winshock"):
-        if is_bad(by_id(vid)):
+        if is_bad(by_id(vid), min_severity="MEDIUM"):
             apply_cap("F", f"Kwetsbaar voor een gekende aanval ({vid.upper()})")
 
-    if is_bad(by_id("rc4")):
+    if is_bad(by_id("rc4"), min_severity="MEDIUM"):
         apply_cap("C", "Verouderde RC4-cijfers worden nog ondersteund")
 
-    cert_bad = [e for e in entries if "cert" in str(e.get("id", "")).lower() and is_bad(e)]
+    # Alleen de echt fatale certificaatcontroles, en pas vanaf HIGH/CRITICAL
+    # — kleine, informatieve certificaatopmerkingen (bv. geen OCSP-stapling)
+    # mogen de score niet onterecht naar F trekken.
+    cert_bad = [e for e in entries
+                if str(e.get("id", "")).lower() in ("cert_expirationstatus", "cert_chain_of_trust", "cert_trust")
+                and is_bad(e, min_severity="HIGH")]
     if cert_bad:
-        apply_cap("F", f"{len(cert_bad)} probleem/problemen met het SSL-certificaat "
-                        f"(bv. verlopen, niet vertrouwd of verkeerde naam) — zie testssl.html")
+        apply_cap("F", f"{len(cert_bad)} ernstig probleem/problemen met het SSL-certificaat "
+                        f"(bv. verlopen of niet vertrouwd) — zie testssl.html")
 
-    if is_bad(by_id("fs")):
+    if is_bad(by_id("fs"), min_severity="MEDIUM"):
         apply_cap("B", "Onvoldoende forward secrecy op de aangeboden cijfers")
 
     hsts, hsts_time = by_id("hsts"), by_id("hsts_time")
@@ -5878,18 +5935,31 @@ def build_html(args, custom_items, auto_items, cover_logo_b64, ssl_info):
     if ssl_info.get("available") and ssl_info.get("grade"):
         g = ssl_info["grade"]
         reasons_html = "".join(f"<li>{esc(r)}</li>" for r in ssl_info.get("reasons", []))
+        if ssl_info.get("source") == "testssl":
+            method_note = (
+                "Deze score is rechtstreeks overgenomen van testssl.sh's eigen "
+                "berekening volgens de publieke SSL Labs 'Server Rating Guide' "
+                "(dezelfde score die ook in testssl.html staat) — AegisProbe "
+                "berekent hem niet zelf opnieuw. Er wordt niets over je server "
+                "naar Qualys of een andere derde partij verstuurd, waardoor dit "
+                "ook werkt voor interne of niet-publiek-bereikbare sites."
+            )
+        else:
+            method_note = (
+                "testssl.sh leverde zelf geen score aan (mogelijk een oudere "
+                "versie of uitgeschakeld), dus toont AegisProbe hier een eigen, "
+                "bewust voorzichtige benadering op basis van dezelfde ruwe "
+                "meetgegevens. Dit is GEEN officiële SSL Labs-score."
+            )
         ssl_section_html = f'''
 <h2>SSL/TLS-beveiligingsscore</h2>
 <p>Deze score geeft in één oogopslag de kwaliteit van de versleuteling weer,
 op dezelfde manier als publieke diensten zoals Qualys SSL Labs dat doen
-(A+ is het beste, F het slechtst) — met als verschil dat deze score volledig
-lokaal berekend wordt en niets over je server naar een derde partij
-verstuurt, en dus ook werkt voor interne of niet-publiek-bereikbare sites.</p>
+(A+ is het beste, F het slechtst).</p>
 <p style="text-align:center;font-size:48px;font-weight:bold;color:{GRADE_COLOR[g]};margin:10px 0;">{esc(g)}</p>
 <ul>{reasons_html}</ul>
-<p><em>Dit is een benadering van de SSL Labs-methodologie, geen officiële
-SSL Labs-score. Voor het volledige, cijfer-per-cijfer technische detail: zie
-testssl.html in de resultatenmap.</em></p>
+<p><em>{method_note} Voor het volledige, cijfer-per-cijfer technische detail:
+zie testssl.html in de resultatenmap.</em></p>
 '''
     else:
         ssl_section_html = '''
@@ -6028,7 +6098,8 @@ def main():
     auto_items += parse_nmap(os.path.join(args.out, "nmap.nmap"))
 
     ssl_info = compute_ssl_grade(os.path.join(args.out, "testssl.json"))
-    grade_severity = {"F": "critical", "D": "critical", "C": "high", "B": "medium", "A-": "low"}
+    grade_severity = {"M": "critical", "T": "critical", "F": "critical", "D": "critical",
+                      "C": "high", "B": "medium", "A-": "low"}
     if ssl_info.get("grade") in grade_severity:
         auto_items.append({
             "severity": grade_severity[ssl_info["grade"]],
@@ -6147,6 +6218,15 @@ prepare_tools() {
   if command -v wpscan >/dev/null 2>&1; then
     banner "Voorbereiding: wpscan-database bijwerken"
     wpscan --update > "$OUT/prep-wpscan.log" 2>&1 || true
+  fi
+
+  if ! command -v mdn-http-observatory-scan >/dev/null 2>&1; then
+    banner "Voorbereiding: MDN HTTP Observatory alsnog installeren (ontbrak in de image)"
+    if npm install -g @mdn/mdn-http-observatory > "$OUT/prep-observatory.log" 2>&1; then
+      finding OK "MDN HTTP Observatory alsnog geïnstalleerd tijdens voorbereiding"
+    else
+      finding INFO "MDN HTTP Observatory kon niet geïnstalleerd worden; wordt overgeslagen voor deze run, zie prep-observatory.log en /opt/mdn-observatory-build.log"
+    fi
   fi
 }
 
@@ -6588,7 +6668,7 @@ want graphql && graphql_check
 want wpscan && wpscan_optional
 want nmap && run_tool nmap nmap -Pn -sT -sV --top-ports 1000 -T3 --open -oA "$OUT/nmap" "$HOST"
 want testssl && run_tool testssl testssl.sh --quiet --warnings batch --color 0 --htmlfile "$OUT/testssl.html" --jsonfile "$OUT/testssl.json" "$HOST:$PORT"
-want sslyze && run_tool sslyze sslyze --json_out="$OUT/sslyze.json" "$HOST:$PORT"
+want sslyze && run_tool sslyze sslyze --mozilla_config=disable --json_out="$OUT/sslyze.json" "$HOST:$PORT"
 if want observatory; then
   if command -v mdn-http-observatory-scan >/dev/null 2>&1; then run_tool observatory mdn-http-observatory-scan "$HOST"
   else echo "observatory niet beschikbaar, overgeslagen"; fi
